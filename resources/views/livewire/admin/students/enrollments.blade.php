@@ -45,7 +45,6 @@ new class extends Component {
     {
         $active_enrollments = Enrollment::where('enrollments.status', 'active')
             ->join('students', 'enrollments.student_id', '=', 'students.id')
-            ->leftJoin('payments', 'enrollments.id', '=', 'payments.enrollment_id') // Optional, if you want search by payment reference
             ->with(['student.user', 'course', 'intake', 'payments'])
             ->when(!empty($this->search), function ($query) {
                 $query->where(function ($q) {
@@ -54,11 +53,12 @@ new class extends Component {
                         ->orWhere('students.email', 'like', "%{$this->search}%")
                         ->orWhere('students.phone', 'like', "%{$this->search}%")
                         ->orWhere('students.admission_number', 'like', "%{$this->search}%")
-                        ->orWhere('payments.reference', 'like', "%{$this->search}%"); // Payment reference search
+                        ->orWhereHas('payments', function ($paymentQuery) {
+                            $paymentQuery->where('reference', 'like', "%{$this->search}%");
+                        });
                 });
             })
             ->select('enrollments.*') // Avoid ambiguous column issues
-            ->groupBy('enrollments.id')
             ->orderBy('students.first_name', 'asc')
             ->paginate($this->perPage);
 
