@@ -85,7 +85,7 @@ new #[Layout('components.layouts.app.frontend')] class extends Component {}; ?>
                             </h4>
                             <p class="fs-4 text-dark mb-0">
                                 +254 798496129<br>
-                                +254 726241095
+                                +254 181399870<br>
                             </p>
                         </div>
 
@@ -146,7 +146,7 @@ new #[Layout('components.layouts.app.frontend')] class extends Component {}; ?>
                             </h4>
                             <p class="fs-4 text-white mb-0">
                                 +254 798496129<br>
-                                +254 726241095
+                                +254 181399870
                             </p>
                         </div>
 
