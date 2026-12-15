@@ -462,7 +462,7 @@
                     </p>
                     <p class="fs-3 text-light mb-2">
                         <iconify-icon icon="mdi:phone-outline" class="fs-6 me-2"></iconify-icon>
-                        +254 798 496129, +254 726 241095
+                        +254 798496129, +254 181399870
                     </p>
                     <p class="fs-3 text-light mb-0">
                         <iconify-icon icon="mdi:map-marker-outline" class="fs-6 me-2"></iconify-icon>
