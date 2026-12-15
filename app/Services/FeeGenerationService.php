@@ -41,32 +41,7 @@ class FeeGenerationService
             return;
         }
 
-        $plans = CourseFeePlan::query()
-            ->where('course_id', $course->id)
-            ->where(function ($q) use ($progression) {
-                $q->where('charge_timing', 'every_trimester')
-
-                    ->orWhere(function ($sub) use ($progression) {
-                        $sub->where('charge_timing', 'every_trimester_after_first')
-                            ->whereRaw('? > 1', [$progression->trimester_sequence]);
-                    })
-
-                    ->orWhere(function ($sub) use ($progression) {
-                        $sub->where('charge_timing', 'specific_trimester')
-                            ->where('trimester_sequence', $progression->trimester_sequence);
-                    })
-
-                    ->orWhere(function ($sub) use ($progression) {
-                        $sub->where('charge_timing', 'on_enrollment')
-                            ->whereRaw('? = 1', [$progression->trimester_sequence]);
-                    })
-                    // on_course_completion and on_graduation_processing are charged
-                    // explicitly via generateCourseCompletionCharges() / generateGraduationCharges()
-                    // and intentionally excluded from normal per-trimester generation.
-                    ;
-            })
-            ->with('feeDefinition')
-            ->get();
+        $plans = $this->plansForProgression($progression);
 
         $newItemsCreated = 0;
 
@@ -105,6 +80,36 @@ class FeeGenerationService
         // FIFO can override a deliberate manual allocation made elsewhere.
         // See FeeItemAdjustmentService::update() and payments/index.blade.php's
         // autoAllocateRemaining toggle for the same class of bug.
+    }
+
+    public function plansForProgression(EnrollmentProgression $progression): \Illuminate\Support\Collection
+    {
+        return CourseFeePlan::query()
+            ->where('course_id', $progression->enrollment->course_id)
+            ->where(function ($q) use ($progression) {
+                $q->where('charge_timing', 'every_trimester')
+
+                    ->orWhere(function ($sub) use ($progression) {
+                        $sub->where('charge_timing', 'every_trimester_after_first')
+                            ->whereRaw('? > 1', [$progression->trimester_sequence]);
+                    })
+
+                    ->orWhere(function ($sub) use ($progression) {
+                        $sub->where('charge_timing', 'specific_trimester')
+                            ->where('trimester_sequence', $progression->trimester_sequence);
+                    })
+
+                    ->orWhere(function ($sub) use ($progression) {
+                        $sub->where('charge_timing', 'on_enrollment')
+                            ->whereRaw('? = 1', [$progression->trimester_sequence]);
+                    })
+                    // on_course_completion and on_graduation_processing are charged
+                    // explicitly via generateCourseCompletionCharges() / generateGraduationCharges()
+                    // and intentionally excluded from normal per-trimester generation.
+                    ;
+            })
+            ->with('feeDefinition')
+            ->get();
     }
 
     protected function applyUnallocatedPayments(Enrollment $enrollment): void

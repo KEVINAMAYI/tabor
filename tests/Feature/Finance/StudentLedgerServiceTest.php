@@ -94,6 +94,70 @@ function makeLedgerCharge(array $setup, float $amount, string $description = 'Tu
     ]);
 }
 
+test('next trimester statement opens 21 days early and bills only on activation after the calendar gap', function () {
+    $setup = makeLedgerTestSetup('rollover');
+    $setup['course']->update(['number_of_trimesters' => 2]);
+    $setup['trimester']->update([
+        'trimester_number' => 3,
+        'start_date' => '2026-09-01',
+        'end_date' => '2026-12-18',
+    ]);
+    $setup['progression']->update(['started_at' => '2026-09-01']);
+    $nextYear = \App\Models\AcademicYear::create([
+        'name' => '2027',
+        'start_date' => '2027-01-01',
+        'end_date' => '2027-12-31',
+        'active' => false,
+    ]);
+    $next = Trimester::create([
+        'academic_year_id' => $nextYear->id,
+        'name' => 'Trimester 1',
+        'trimester_number' => 1,
+        'start_date' => '2027-01-11',
+        'end_date' => '2027-04-30',
+        'status' => 'upcoming',
+    ]);
+    $currentCharge = makeLedgerCharge($setup, 1000);
+    CourseFeePlan::create([
+        'course_id' => $setup['course']->id,
+        'fee_definition_id' => $currentCharge->fee_definition_id,
+        'charge_timing' => 'specific_trimester',
+        'trimester_sequence' => 2,
+        'amount' => 2500,
+    ]);
+
+    $run = fn (string $date, bool $dryRun = false) => $this->artisan('finance:process-trimester-transitions', [
+        '--date' => $date,
+        '--dry-run' => $dryRun,
+    ])->assertSuccessful();
+    $progressions = fn () => $setup['enrollment']->progressions();
+
+    $run('2026-11-26');
+    expect($progressions()->count())->toBe(1);
+    $run('2026-11-27', true);
+    expect($progressions()->count())->toBe(1);
+    $run('2026-11-27');
+    $run('2026-12-18');
+
+    $upcoming = $progressions()->where('trimester_id', $next->id)->sole();
+    expect($upcoming->status)->toBe('upcoming')
+        ->and($setup['progression']->fresh()->status)->toBe('active')
+        ->and($upcoming->feeItems()->count())->toBe(0);
+    $statement = app(StudentLedgerService::class)->buildProgressionStatement($setup['student'], $upcoming);
+    expect($statement['ledger']->where('source_type', 'estimate')->sum('dr'))->toBe(2500.0)
+        ->and($upcoming->feeItems()->count())->toBe(0);
+
+    $run('2026-12-19');
+    expect($setup['progression']->fresh()->status)->toBe('completed')
+        ->and($setup['progression']->fresh()->completed_at->toDateString())->toBe('2026-12-18')
+        ->and($upcoming->fresh()->status)->toBe('upcoming');
+    $run('2027-01-11');
+    $run('2027-01-12');
+    expect($upcoming->fresh()->status)->toBe('active')
+        ->and($upcoming->feeItems()->sole()->charge_date->toDateString())->toBe('2027-01-11')
+        ->and($progressions()->count())->toBe(2);
+});
+
 test('a fully allocated payment credits its actual allocated amount (regression guard)', function () {
     $setup = makeLedgerTestSetup('full');
     makeLedgerCharge($setup, 1000);

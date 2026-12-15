@@ -542,7 +542,7 @@
             {{-- STATEMENTS TAB --}}
             <div class="tab-pane fade" id="tab-statements" role="tabpanel">
                 @php
-                    $stmtProgs = $discountProgressions->whereIn('status', ['active', 'completed'])->values();
+                    $stmtProgs = $discountProgressions->whereIn('status', ['active', 'completed', 'upcoming'])->values();
                 @endphp
 
                 @if ($stmtProgs->isEmpty())

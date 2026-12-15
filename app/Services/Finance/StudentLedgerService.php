@@ -8,6 +8,7 @@ use App\Models\Payment;
 use App\Models\PaymentAllocation;
 use App\Models\Student;
 use App\Models\StudentFeeItem;
+use App\Services\FeeGenerationService;
 use Carbon\Carbon;
 use Illuminate\Support\Collection;
 
@@ -55,6 +56,9 @@ class StudentLedgerService
         $openingBalance = $this->openingBalance($student, $progression);
 
         $entries = $this->ledgerEntries($student, $progression, $startDate, $endDate);
+        if ($progression->status === 'upcoming') {
+            $entries = $entries->concat($this->projectedCharges($progression, $startDate));
+        }
 
         $runningBalance = $openingBalance;
 
@@ -82,6 +86,26 @@ class StudentLedgerService
             'total_credits'   => $ledger->sum('cr'),
             'ledger'          => $ledger,
         ];
+    }
+
+    protected function projectedCharges(EnrollmentProgression $progression, Carbon $startDate): Collection
+    {
+        if (!$progression->enrollment?->course || $progression->enrollment->status !== 'active') {
+            return collect();
+        }
+
+        $postedPlanIds = $progression->feeItems()->whereNotNull('course_fee_plan_id')->pluck('course_fee_plan_id');
+
+        return app(FeeGenerationService::class)->plansForProgression($progression)
+            ->whereNotIn('id', $postedPlanIds)
+            ->map(fn ($plan) => [
+                'date' => $startDate,
+                'reference' => 'EST',
+                'description' => $plan->feeDefinition?->name ?? 'Fee',
+                'dr' => max(0, (float) $plan->amount),
+                'cr' => max(0, -(float) $plan->amount),
+                'source_type' => 'estimate',
+            ]);
     }
 
     protected function ledgerEntries(

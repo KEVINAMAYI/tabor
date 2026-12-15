@@ -5,7 +5,6 @@ namespace App\Console\Commands;
 use App\Models\Enrollment;
 use App\Models\EnrollmentProgression;
 use App\Models\Trimester;
-use App\Services\AcademicCalendarService;
 use App\Services\EnrollmentProgressionService;
 use App\Services\FeeGenerationService;
 use Illuminate\Console\Command;
@@ -27,10 +26,7 @@ class ProcessTrimesterTransitions extends Command
         'graduated',
     ];
 
-    // How many days before a trimester ends the system proactively creates
-    // the next one, so there's a real trimester to roll into ahead of time
-    // instead of only ever getting one reactively on the day it's needed.
-    protected int $nextTrimesterLeadDays = 14;
+    protected int $nextProgressionLeadDays = 21;
 
     public function handle(): int
     {
@@ -46,13 +42,13 @@ class ProcessTrimesterTransitions extends Command
             DB::transaction(function () use ($processDate) {
                 $this->syncTrimesterStatuses($processDate);
 
-                $activeTrimester = $this->getActiveTrimester($processDate);
-
-                $this->ensureNextTrimesterExists($activeTrimester, $processDate);
-
                 $this->completeEndedProgressions($processDate);
 
-                $this->ensureActiveProgressionsForTrimester($activeTrimester, $processDate);
+                $activeTrimester = $this->getActiveTrimester($processDate);
+                if ($activeTrimester) {
+                    $this->ensureActiveProgressionsForTrimester($activeTrimester, $processDate);
+                    $this->prepareUpcomingProgressions($activeTrimester, $processDate);
+                }
             });
 
             $this->info('Trimester transitions processed successfully.');
@@ -93,41 +89,70 @@ class ProcessTrimesterTransitions extends Command
             ->update(['status' => 'upcoming']);
     }
 
-    protected function getActiveTrimester($processDate): Trimester
+    protected function getActiveTrimester($processDate): ?Trimester
     {
-        $activeTrimester = Trimester::query()
+        return Trimester::query()
             ->whereDate('start_date', '<=', $processDate)
             ->whereDate('end_date', '>=', $processDate)
+            ->orderByDesc('start_date')
             ->first();
-
-        if ($activeTrimester) {
-            return $activeTrimester;
-        }
-
-        if ($this->option('dry-run')) {
-            throw new \RuntimeException('No active trimester found for dry-run date.');
-        }
-
-        return app(AcademicCalendarService::class)
-            ->getOrCreateTrimesterForDate($processDate);
     }
 
-    protected function ensureNextTrimesterExists(Trimester $activeTrimester, $processDate): void
+    protected function prepareUpcomingProgressions(Trimester $current, $processDate): void
     {
-        if ($this->option('dry-run')) {
-            $daysToEnd = $processDate->diffInDays($activeTrimester->end_date, false);
-            if ($daysToEnd <= $this->nextTrimesterLeadDays) {
-                $this->line("Would ensure the trimester following {$activeTrimester->name} exists (within {$this->nextTrimesterLeadDays}-day lead time).");
-            }
+        if ($processDate->lt($current->end_date->copy()->subDays($this->nextProgressionLeadDays))) {
             return;
         }
 
-        $created = app(AcademicCalendarService::class)
-            ->ensureNextTrimesterWithinLeadTime($activeTrimester, $this->nextTrimesterLeadDays, $processDate);
+        $next = Trimester::query()
+            ->whereDate('start_date', '>', $current->end_date)
+            ->orderBy('start_date')
+            ->orderBy('id')
+            ->first();
 
-        if ($created) {
-            $this->info("Created upcoming trimester {$created->name} ({$created->start_date->toDateString()} - {$created->end_date->toDateString()}).");
+        if (!$next) {
+            $this->warn("No next trimester is configured after {$current->end_date->toDateString()}.");
+            return;
         }
+
+        $count = 0;
+        Enrollment::query()
+            ->where('status', 'active')
+            ->whereNotNull('assigned_start_trimester_id')
+            ->whereHas('course', fn($query) => $query->where('allows_continuous_intake', false))
+            ->whereHas('progressions', fn($query) => $query
+                ->where('trimester_id', $current->id)->where('status', 'active'))
+            ->with(['course', 'progressions' => fn($query) => $query->orderByDesc('trimester_sequence')])
+            ->lockForUpdate()
+            ->chunkById(100, function ($enrollments) use ($current, $next, &$count) {
+                foreach ($enrollments as $enrollment) {
+                    $latest = $enrollment->progressions->first();
+                    if ($latest?->trimester_id !== $current->id || $latest->status !== 'active') {
+                        continue;
+                    }
+
+                    $nextSequence = $latest->trimester_sequence + 1;
+                    if ($nextSequence > (int) $enrollment->course->number_of_trimesters) {
+                        continue;
+                    }
+
+                    if (!$this->option('dry-run')) {
+                        $enrollment->progressions()->firstOrCreate(
+                            ['trimester_sequence' => $nextSequence],
+                            [
+                                'student_id' => $enrollment->student_id,
+                                'trimester_id' => $next->id,
+                                'status' => 'upcoming',
+                                'started_at' => $next->start_date,
+                            ]
+                        );
+                    }
+                    $count++;
+                }
+            });
+
+        $action = $this->option('dry-run') ? 'Would prepare' : 'Prepared';
+        $this->info("{$action} {$count} upcoming progression(s) for {$next->name} starting {$next->start_date->toDateString()}.");
     }
 
     protected function completeEndedProgressions($processDate): void
@@ -262,6 +287,21 @@ class ProcessTrimesterTransitions extends Command
             ->first();
 
         if ($existingForTrimester) {
+            if (!in_array($existingForTrimester->status, ['upcoming', 'active'], true)) {
+                return;
+            }
+
+            if ($existingForTrimester->status === 'upcoming') {
+                $prior = $enrollment->progressions->firstWhere('trimester_sequence', $existingForTrimester->trimester_sequence - 1);
+                if ($enrollment->status !== 'active' || ($prior && $prior->status !== 'completed')) {
+                    return;
+                }
+
+                if ($this->option('dry-run')) {
+                    $this->line("Would activate T{$existingForTrimester->trimester_sequence} for enrollment {$enrollment->id}.");
+                }
+            }
+
             if (!$this->option('dry-run')) {
                 $existingForTrimester->update([
                     'status' => 'active',
@@ -292,7 +332,7 @@ class ProcessTrimesterTransitions extends Command
             return;
         }
 
-        if ($lastProgression->status !== 'completed') {
+        if ($enrollment->course->allows_continuous_intake || $lastProgression->status !== 'completed') {
             return;
         }
 

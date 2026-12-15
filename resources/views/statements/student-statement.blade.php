@@ -403,7 +403,10 @@
     </table>
 
     {{-- LEDGER --}}
-    <div class="section">Ledger</div>
+    @if ($progression->status === 'upcoming')
+        <p>Upcoming trimester estimate. Expected fees are based on the current fee plan. The balance carried forward may change before the trimester begins.</p>
+    @endif
+    <div class="section">{{ $progression->status === 'upcoming' ? 'Estimated Fees and Balance' : 'Ledger' }}</div>
     <table class="ledger">
         <thead>
             <tr>
