@@ -222,6 +222,17 @@ new class extends Component {
         $this->addCourse();
     }
 
+    public function openAddCourseModal(): void
+    {
+        abort_unless(auth()->user()->hasPermissionTo('add-courses'), 403);
+
+        $search = $this->search;
+        $this->resetForm();
+        $this->search = $search;
+        $this->resetValidation();
+        $this->dispatch('show-course-modal');
+    }
+
     public function addCourse()
     {
         $this->validate();
@@ -440,12 +451,6 @@ new class extends Component {
         }
     }
 
-    #[On('setLecturers')]
-    public function setLecturers($lecturers)
-    {
-        $this->lecturer_ids = $lecturers ?? [];
-    }
-
     public function deleteCourse($id)
     {
         try {
@@ -524,7 +529,6 @@ new class extends Component {
         $this->student_once_fee_ids = $this->defaultStudentOnceFeeIds();
 
         $this->dispatch('reset-file-input');
-        $this->dispatch('reset-select2');
     }
 
     #[On('select-all')]
@@ -659,10 +663,10 @@ new class extends Component {
                         @endcan
 
                         @can('add-courses')
-                            <a href="javascript:void(0)" wire:click="$dispatch('show-course-modal')"
+                            <button type="button" wire:click="openAddCourseModal"
                                 class="btn btn-primary d-flex align-items-center">
                                 <i class="ti ti-book text-white me-1 fs-5"></i> Add Course
-                            </a>
+                            </button>
                         @endcan
                     </div>
                 </div>
@@ -670,11 +674,14 @@ new class extends Component {
 
             <!-- Modal -->
             <div class="modal fade" id="addCourseModal" tabindex="-1" role="dialog"
-                aria-labelledby="addCourseModalTitle" aria-hidden="true" wire:ignore.self>
+                aria-labelledby="addCourseModalTitle" aria-hidden="true" wire:ignore.self
+                x-data
+                x-on:show-course-modal.window="window.bootstrap.Modal.getOrCreateInstance($el).show()"
+                x-on:hide-course-modal.window="window.bootstrap.Modal.getInstance($el)?.hide()">
                 <div class="modal-dialog modal-xl modal-dialog-centered" role="document">
                     <div class="modal-content">
                         <div class="modal-header d-flex align-items-center">
-                            <h5 class="modal-title">{{ $editId ? 'Update' : 'Add' }} Course</h5>
+                            <h5 class="modal-title" id="addCourseModalTitle">{{ $editId ? 'Update' : 'Add' }} Course</h5>
                             <button type="button" class="btn-close" data-bs-dismiss="modal"
                                 aria-label="Close"></button>
                         </div>
@@ -727,10 +734,11 @@ new class extends Component {
                                                 </div>
 
                                                 <div class="col-md-6" wire:ignore>
-                                                    <label class="form-label">Course Lecturers</label>
+                                                    <label for="lecturersSelect" class="form-label">Course Lecturers</label>
                                                     <select id="lecturersSelect"
                                                         style="padding-top:10px; padding-bottom:10px;"
                                                         class="form-control select2" multiple
+                                                        wire:model="lecturer_ids"
                                                         data-placeholder="Select lecturers">
                                                         @foreach ($lecturers as $lecturer)
                                                             <option value="{{ $lecturer->id }}">
@@ -1155,78 +1163,36 @@ new class extends Component {
     </div>
 </div>
 
-@push('scripts')
-    <script src="assets/libs/select2/dist/js/select2.full.min.js"></script>
-@endpush
-
 @script
     <script>
-        function initializeMultiSelect(context = document) {
-            $(context).find('select.select2[multiple]').each(function() {
-                const $el = $(this);
-                const parentModal = $el.closest('.modal');
+        const modal = $wire.$el.querySelector('#addCourseModal');
+        const lecturers = modal.querySelector('#lecturersSelect');
 
-                // avoid double init
-                if ($el.hasClass("select2-hidden-accessible")) return;
-
-                $el.select2({
-                    width: '100%',
-                    dropdownParent: parentModal.length ? parentModal : $(document.body),
-                    placeholder: $el.data('placeholder') || 'Select options',
-                    allowClear: $el.data('allow-clear') === "true",
-                    minimumResultsForSearch: 0
-                });
-
-                // Sync values to Livewire on change
-                $el.on('change', function() {
-                    let selected = $(this).val();
-                    Livewire.dispatch('setLecturers', {
-                        lecturers: selected
-                    });
-                });
-            });
-        }
-
-        function setSelect2ValuesFromLivewire() {
-            try {
-                const selected = (Livewire?.find(document.querySelector('[wire\\:id]')?.getAttribute('wire:id'))?.get(
-                    'lecturer_ids')) || [];
-                $('#lecturersSelect').val(selected).trigger('change.select2');
-            } catch (e) {
-                // fallback: do nothing
+        modal.addEventListener('shown.bs.modal', () => {
+            if (typeof window.jQuery?.fn?.select2 !== 'function') {
+                return;
             }
-        }
 
-        initializeMultiSelect();
+            const $lecturers = window.jQuery(lecturers);
+            if (!$lecturers.hasClass('select2-hidden-accessible')) {
+                $lecturers.select2({
+                    width: '100%',
+                    dropdownParent: window.jQuery(modal),
+                    placeholder: lecturers.dataset.placeholder,
+                });
 
-        window.addEventListener('show-course-modal', () => {
-            const modalEl = document.getElementById('addCourseModal');
-            const modal = new bootstrap.Modal(modalEl);
-            modal.show();
+                $lecturers.on('change', () => {
+                    $wire.$set('lecturer_ids', $lecturers.val() ?? [], false);
+                });
+            }
 
-            // initialize + apply selected values after modal opens
-            setTimeout(() => {
-                initializeMultiSelect(modalEl);
-                setSelect2ValuesFromLivewire();
-            }, 150);
+            $lecturers.val($wire.lecturer_ids ?? []).trigger('change.select2');
         });
 
-        window.addEventListener('hide-course-modal', () => {
-            bootstrap.Modal.getInstance(document.getElementById('addCourseModal'))?.hide();
-        });
-
-        window.addEventListener('reset-file-input', () => {
-            let fileInputs = document.querySelectorAll('input[type="file"]');
-            fileInputs.forEach(input => {
+        $wire.$on('reset-file-input', () => {
+            modal.querySelectorAll('input[type="file"]').forEach(input => {
                 input.value = '';
             });
-        });
-
-        window.addEventListener('reset-select2', () => {
-            // Clear select2 selections visually
-            if ($('#lecturersSelect').length) {
-                $('#lecturersSelect').val(null).trigger('change.select2');
-            }
         });
     </script>
 @endscript
