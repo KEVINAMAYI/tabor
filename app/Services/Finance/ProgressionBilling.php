@@ -68,13 +68,14 @@ class ProgressionBilling
                 $rows[] = ['action' => 'Review unlinked #'.$item->id, 'description' => $item->description, 'amount' => $item->amount];
             }
             $existing = $items->concat($orphans);
-            $add = function ($definition, $amount, $origin, $plan = null, $rule = null) use (&$rows, $p, $post, $date, $items) {
+            $add = function ($definition, $amount, $origin, $plan = null, $rule = null, $scheduled = null) use (&$rows, $p, $post, $date, $items) {
                 $amount = round($amount, 2);
-                $rows[] = ['action' => $origin, 'description' => $definition->name, 'amount' => $amount, 'definition' => $definition->id, 'plan' => $plan?->id, 'rule' => $rule?->id, 'date' => \Illuminate\Support\Carbon::parse($date)->toDateString()];
+                $rows[] = ['action' => $origin, 'description' => $definition->name, 'amount' => $amount, 'definition' => $definition->id, 'plan' => $plan?->id, 'rule' => $rule?->id, 'schedule' => $scheduled?->id, 'date' => \Illuminate\Support\Carbon::parse($date)->toDateString()];
                 $item = new StudentFeeItem([
                     'student_id' => $p->student_id, 'enrollment_id' => $p->enrollment_id,
                     'enrollment_progression_id' => $p->id, 'trimester_id' => $p->trimester_id,
                     'fee_definition_id' => $definition->id, 'course_fee_plan_id' => $plan?->id,
+                    'schedule_rule_id' => $scheduled?->id, 'billing_source' => $origin,
                     'fee_rule_id' => $rule?->id, 'description' => $definition->name,
                     'amount' => $amount, 'amount_paid' => 0, 'balance' => $amount,
                     'charge_date' => $date, 'due_date' => $amount > 0 ? $date : null,
@@ -99,6 +100,15 @@ class ProgressionBilling
             foreach ($rules->whereIn('kind', ['charge', 'override']) as $rule) {
                 $targets->put($rule->fee_definition_id, $rule->definition);
             }
+            $scheduled = app(TrimesterFees::class)->resolve($p);
+            foreach ($scheduled as $schedule) {
+                $targets->put($schedule->fee_definition_id, $schedule->definition);
+            }
+            // A missing course plan must not leave a continuing student without tuition.
+            $tuition = $prior->first(fn ($item) => $item->feeDefinition?->slug === 'tuition_fee');
+            if ($tuition && $tuition->feeDefinition->active) {
+                $targets->put($tuition->fee_definition_id, $tuition->feeDefinition);
+            }
             foreach ($targets as $id => $definition) {
                 $plan = $plans->firstWhere('fee_definition_id', $id);
                 $rule = $rules->whereIn('kind', ['charge', 'override'])->firstWhere('fee_definition_id', $id);
@@ -108,18 +118,28 @@ class ProgressionBilling
                     || ($rule && $items->contains('fee_rule_id', $rule->id))) {
                     continue;
                 }
+                $schedule = $scheduled->get($id);
+                if ($schedule && !$rule) {
+                    if ($schedule->decision === 'set') {
+                        $add($definition, $schedule->amount, 'Schedule #'.$schedule->id, $plan, null, $schedule);
+                    }
+                    continue;
+                }
                 $amount = $plan?->amount;
                 $origin = 'Course plan';
-                if ($rule && ($rule->kind === 'override' || !$plan)) {
+                if ($rule && ($rule->kind === 'override' || !$plan || $schedule)) {
                     $amount = $rule->value;
                     $origin = 'Rule #'.$rule->id;
+                } elseif (!$plan && $definition->slug === 'tuition_fee') {
+                    $amount = $p->enrollment->course->price ?? $tuition?->amount;
+                    $origin = 'Standard tuition fallback';
                 } elseif ($definition->slug === 'exam-fee' && $plan?->charge_timing !== 'specific_trimester') {
                     $exam = $prior->where('fee_definition_id', $id)->where('amount', '>=', 0);
                     if ($exam?->count() > 1) {
                         $rows[] = ['action' => 'Review multiple prior exams', 'description' => $definition->name, 'amount' => null];
-                        continue;
+                        $amount ??= $p->enrollment->course->exam_fee;
                     }
-                    if ($exam?->isNotEmpty() && $exam->first()->status !== 'waived') {
+                    if ($exam?->count() === 1 && $exam->first()->status !== 'waived') {
                         $amount = $exam->first()->amount;
                         $origin = 'Previous exam';
                     }
@@ -129,14 +149,13 @@ class ProgressionBilling
                 }
             }
 
-            $tuition = $prior->first(fn ($item) => $item->feeDefinition?->slug === 'tuition_fee');
-            if ($tuition && !$items->contains('fee_definition_id', $tuition->fee_definition_id)) {
+            if ($tuition && $scheduled->get($tuition->fee_definition_id)?->decision !== 'skip' && !$items->contains('fee_definition_id', $tuition->fee_definition_id)) {
                 $rows[] = ['action' => 'Review missing tuition plan', 'description' => 'Tuition Fee', 'amount' => null];
             }
 
             $pair = $this->priorDiscounts($p);
             if ($pair && $pair[0] === $pair[1] && $items->contains(fn ($item) => $item->amount > 0)
-                && $orphans->isEmpty()) {
+                && !$orphans->contains(fn ($item) => $item->amount < 0)) {
                 $discount = FeeDefinition::where('slug', 'discount')->where('active', true)->firstOrFail();
                 $add($discount, -$pair[0] / 100, 'Matching discounts from previous two terms');
             }

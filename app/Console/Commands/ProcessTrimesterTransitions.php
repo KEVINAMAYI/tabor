@@ -59,6 +59,23 @@ class ProcessTrimesterTransitions extends Command
                 }
             });
 
+            foreach (app(\App\Services\Finance\TrimesterFees::class)->prepare($processDate,$dry) as $alert) {
+                $this->warn($alert);
+                if (!$dry) {
+                    Log::notice($alert);
+                }
+            }
+            // A historical replay or dry run must never send real notifications.
+            if (!$dry && !$this->option('date')) {
+                try {
+                    $sent = app(\App\Services\Finance\FeeReviewReminder::class)->deliver($processDate,$this->nextProgressionLeadDays);
+                    if ($sent) {
+                        $this->info("Fee reminders accepted by mail transport: {$sent}");
+                    }
+                } catch (\Throwable $error) {
+                    Log::error('Fee review notification failed', ['exception'=>get_class($error)]);
+                }
+            }
             if ($this->reconcileBilling($processDate) > 0) {
                 return self::FAILURE;
             }
@@ -121,18 +138,20 @@ class ProcessTrimesterTransitions extends Command
                     $billing = app(\App\Services\Finance\ProgressionBilling::class);
                     $rows = $billing->run($p);
                     $issues = collect($rows)->pluck('action')->filter(fn ($action) => str_starts_with($action, 'Review'))->values()->all();
+                    $billable = array_values(array_filter($rows, fn ($row) => !str_starts_with($row['action'], 'Review')));
                     $chargeDate = ($p->started_at ?? $p->trimester->start_date)->toDateString();
                     if ($rows && !\App\Models\AccountingPeriod::containingDate($chargeDate)->where('status', 'open')
                         ->when(!$dry, fn ($q) => $q->sharedLock())->first()) {
+                        $billable = [];
                         $issues[] = "No open accounting period for {$chargeDate}";
                     }
-                    if ($rows && $billing->needsDiscountDecision($p)) {
+                    if ($billing->needsDiscountDecision($p)) {
                         $issues[] = 'Previous two discounts differ. Confirm the approved amount in Student Fee Items';
                     }
-                    if (!$dry && !$issues && $rows && $billing->run($p, true) !== $rows) {
+                    if (!$dry && $billable && $billing->run($p, true) !== $rows) {
                         throw new \RuntimeException('Charges changed during billing');
                     }
-                    return compact('issues', 'rows');
+                    return ['issues'=>$issues, 'rows'=>$billable];
                 }, 3);
                 if (!$result) {
                     continue;
@@ -140,12 +159,11 @@ class ProcessTrimesterTransitions extends Command
                 $checked++;
                 if ($result['issues']) {
                     $held++;
-                    $message = "Enrollment {$candidate->enrollment_id} held: ".implode(', ', $result['issues']);
+                    $message = "Enrollment {$candidate->enrollment_id} review: ".implode(', ', $result['issues']);
                     $this->warn($message);
                     if (!$dry) {
                         Log::warning($message);
                     }
-                    continue;
                 }
                 foreach ($result['rows'] as $row) {
                     $items++;
@@ -158,7 +176,7 @@ class ProcessTrimesterTransitions extends Command
                 $this->error("Billing failed for progression {$candidate->id}. See log. Will retry next run.");
             }
         }
-        $summary = "Billing checked {$checked}, held {$held}, failed {$failed}, ".($dry ? 'would post' : 'posted')
+        $summary = "Billing checked {$checked}, for review {$held}, failed {$failed}, ".($dry ? 'would post' : 'posted')
             ." {$items} items, net KES ".number_format($net, 2);
         $this->info($summary);
         if (!$dry) {

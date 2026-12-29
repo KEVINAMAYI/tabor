@@ -81,6 +81,8 @@ Route::middleware(['auth', 'active', 'password_changed'])->prefix('admin')->grou
     // Route to manage settings
     Volt::route('settings/academic-calendar', 'admin.settings.academic-calendar.index')->name('settings.academic-calendar');
     Volt::route('settings/fee-definitions', 'admin.settings.fee-definitions.index')->name('settings.fee-definitions');
+    Volt::route('settings/trimester-fee-schedules', 'admin.settings.trimester-fee-schedules')
+        ->name('settings.trimester-fee-schedules');
     Volt::route('settings/course-fee-plans', 'admin.settings.course-fee-plans')->name('settings.course-fee-plans');
     Volt::route('settings/student-fee-items', 'admin.settings.student-fee-items')->name('settings.student-fee-items');
 

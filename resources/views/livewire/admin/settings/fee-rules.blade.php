@@ -200,8 +200,8 @@ new class extends Component {
         @foreach($errors->all() as $error)<div class="text-danger" role="alert">{{ $error }}</div>@endforeach
         @if($notice)<div class="alert alert-success" role="status">{{ $notice }}</div>@endif
         @if($target)
-            @if($preview && app(\App\Services\Finance\ProgressionBilling::class)->needsDiscountDecision($target))
-                <div class="alert alert-warning">Automatic billing is on hold because the last two trimester discounts differ. Confirm the approved amount. Save a rule above to continue the discount. To bill this term without it, review and post the items below.</div>
+            @if(app(\App\Services\Finance\ProgressionBilling::class)->needsDiscountDecision($target))
+                <div class="alert alert-warning">The last two discounts differ. Standard fees can still post. Save a rule to apply an approved discount.</div>
             @endif
             @if($preview && !\App\Models\AccountingPeriod::containingDate($target->started_at?->toDateString())->where('status','open')->exists())
                 <div class="alert alert-warning">No open accounting period for this start date. Open it before posting so the general ledger can record new charges.</div>

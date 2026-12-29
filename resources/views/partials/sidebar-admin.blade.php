@@ -126,6 +126,13 @@
                                     <span class="hide-menu">Course Fee Plans</span>
                                 </a>
                             </li>
+                            @if(auth()->user()->hasAnyRole(['super-admin','admin','finance-manager']))
+                                <li class="sidebar-item">
+                                    <a wire:navigate class="sidebar-link" href="{{ route('settings.trimester-fee-schedules') }}">
+                                        <i class="ti ti-calendar-dollar"></i><span class="hide-menu">Trimester Fee Schedules</span>
+                                    </a>
+                                </li>
+                            @endif
 
                             <li class="sidebar-item">
                                 <a wire:navigate

@@ -30,10 +30,9 @@ class FeeGenerationService
             $preview = $billing->run($locked);
             $issues = collect($preview)->filter(fn ($row) => str_starts_with($row['action'], 'Review'));
             if ($issues->isNotEmpty()) {
-                logger()->warning('Automatic billing held for review', [
+                logger()->warning('Automatic billing exceptions', [
                     'progression' => $locked->id, 'issues' => $issues->pluck('action')->all(),
                 ]);
-                return;
             }
             // Do not silently create unjournaled charges across a year boundary.
             if ($preview && \App\Models\AccountingPeriod::exists()

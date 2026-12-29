@@ -289,7 +289,7 @@ test('daily billing compares consecutive discount totals and respects a finance 
     $latest = $credit(2,150.01);
     $run = fn () => $this->artisan('finance:process-trimester-transitions',['--date'=>'2026-08-25'])->assertSuccessful();
     $run();
-    expect($billing->needsDiscountDecision($p))->toBeTrue()->and($p->feeItems()->count())->toBe(0);
+    expect($billing->needsDiscountDecision($p))->toBeTrue()->and($p->feeItems()->count())->toBe(1);
     $latest->update(['amount'=>-150,'balance'=>-150]);
     $run();
     $run();
