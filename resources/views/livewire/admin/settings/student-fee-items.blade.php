@@ -49,11 +49,17 @@ new class extends Component {
             'fee_definition_id' => ['nullable', 'exists:fee_definitions,id'],
             'trimester_id' => ['nullable', 'exists:trimesters,id'],
             'description' => ['required', 'string', 'max:255'],
-            'amount' => ['required', 'numeric', 'not_in:0'],
+            'amount' => ['required', 'numeric', 'min:0', 'decimal:0,2'],
             'charge_date' => ['required', 'date'],
             'due_date' => ['nullable', 'date'],
             'status' => ['required', 'in:pending,partial,paid,overdue,cancelled'],
         ];
+    }
+
+    #[\Livewire\Attributes\On('billing-posted')]
+    public function refreshBilling(): void
+    {
+        $this->resetPage();
     }
 
     public function mount(): void
@@ -199,7 +205,7 @@ new class extends Component {
             'progressions' => EnrollmentProgression::query()
                 ->with(['trimester.academicYear', 'enrollment.course'])
                 ->when(filled($this->enrollment_id), fn($q) => $q->where('enrollment_id', $this->enrollment_id))
-                ->whereIn('status', ['active', 'completed'])
+                ->whereIn('status', ['active', 'completed', 'upcoming'])
                 ->orderBy('trimester_sequence')
                 ->get(),
 
@@ -208,7 +214,7 @@ new class extends Component {
             'trimesters' => Trimester::query()
                 ->with('academicYear')
                 ->where(function ($q) {
-                    $q->whereDate('start_date', '<=', now())->orWhere('status', 'closed')->orWhere('status', 'active');
+                    $q->whereDate('start_date', '<=', now())->orWhere('status', 'closed')->orWhereIn('status', ['active', 'upcoming']);
                 })
                 ->orderBy('start_date')
                 ->get(),
@@ -238,7 +244,7 @@ new class extends Component {
         $this->fee_definition_id = $item->fee_definition_id;
         $this->trimester_id = $item->trimester_id;
         $this->description = $item->description;
-        $this->amount = $item->amount;
+        $this->amount = abs((float) $item->amount);
         $this->charge_date = optional($item->charge_date)->format('Y-m-d');
         $this->due_date = optional($item->due_date)->format('Y-m-d');
         $this->status = $item->status;
@@ -255,7 +261,29 @@ new class extends Component {
         try {
             DB::beginTransaction();
 
-            $amount = (float) $this->amount;
+            $amount = $this->normalizedFeeItemAmount();
+            if ($amount == 0 && !FeeDefinition::whereKey($this->fee_definition_id)->where('slug','exam-fee')->exists()) {
+                throw new \DomainException('Only an examination fee may be explicitly set to zero.');
+            }
+            if ($this->enrollment_id && !Enrollment::whereKey($this->enrollment_id)->where('student_id', $this->student_id)->exists()) {
+                throw new \DomainException('The enrollment belongs to a different student.');
+            }
+            if ($this->enrollment_progression_id) {
+                $progression = EnrollmentProgression::whereKey($this->enrollment_progression_id)
+                    ->where('enrollment_id', $this->enrollment_id)->where('student_id', $this->student_id)
+                    ->where('trimester_id', $this->trimester_id)->whereIn('status', ['active','completed','upcoming'])
+                    ->lockForUpdate()->first();
+                if (!$progression) {
+                    throw new \DomainException('Choose a matching student, enrollment, progression and trimester.');
+                }
+                if (FeeDefinition::whereKey($this->fee_definition_id)->where('slug','exam-fee')->exists()
+                    && $progression->feeItems()->where('fee_definition_id', $this->fee_definition_id)
+                        ->when($this->isEditing, fn ($q) => $q->whereKeyNot($this->feeItemId))->exists()) {
+                    throw new \DomainException('An exam fee already exists. Edit its amount instead.');
+                }
+            } elseif (Trimester::whereKey($this->trimester_id)->where('status','upcoming')->exists()) {
+                throw new \DomainException('Select the upcoming progression before saving.');
+            }
 
             if ($this->isEditing) {
                 $item = StudentFeeItem::query()->where('id', $this->feeItemId)->lockForUpdate()->firstOrFail();
@@ -284,8 +312,11 @@ new class extends Component {
                 $newAmount = $updateData['amount'];
 
                 if (abs($newAmount - $oldAmount) > 0.001) {
-                    $amountPaid = min((float) $item->amount_paid, $newAmount);
-                    $balance = max(0, round($newAmount - $amountPaid, 2));
+                    $amountPaid = (float) $item->amount_paid;
+                    if ($amountPaid > 0 && $amountPaid > $newAmount) {
+                        throw new \DomainException('Reconcile payments before reducing a fee below the paid amount.');
+                    }
+                    $balance = round($newAmount - $amountPaid, 2);
                     $updateData['amount_paid'] = $amountPaid;
                     $updateData['balance'] = $balance;
                     $updateData['status'] = $balance <= 0 ? 'paid' : ($amountPaid > 0 ? 'partial' : 'pending');
@@ -320,7 +351,7 @@ new class extends Component {
             $this->dispatch('hide-fee-item-modal');
             $this->resetForm();
 
-            LivewireAlert::text($this->isEditing ? 'Fee item updated and allocations rebuilt successfully.' : 'Fee item created and allocations rebuilt successfully.')
+            LivewireAlert::text('Fee item saved. Existing allocations were preserved.')
                 ->success()
                 ->toast()
                 ->position('top-end')
@@ -530,8 +561,7 @@ new class extends Component {
             <div>
                 <h4 class="fw-semibold mb-1">Student Fee Items</h4>
                 <p class="text-muted small mb-0">
-                    Manage all posted student charges. New or edited items can consume unallocated payments
-                    automatically.
+                    Review posted charges and adjust individual items. Existing payment allocations are preserved.
                 </p>
             </div>
 
@@ -539,6 +569,10 @@ new class extends Component {
                 <i class="ti ti-plus me-1"></i> Add Fee Item
             </button>
         </div>
+
+        @if(auth()->user()?->hasAnyRole(['super-admin','admin','finance-manager']))
+            <livewire:admin.settings.fee-rules />
+        @endif
 
         <div class="row g-3 mb-4">
             <div class="col-md-3">

@@ -24,62 +24,28 @@ class FeeGenerationService
 
     public function generateChargesForProgression(EnrollmentProgression $progression): void
     {
-        // Never charge a deferred or cancelled progression
-        if (in_array($progression->status, ['deferred', 'cancelled', 'repeated'], true)) {
-            return;
-        }
-
-        $progression->loadMissing([
-            'enrollment.course',
-            'trimester',
-        ]);
-
-        $enrollment = $progression->enrollment;
-        $course = $enrollment->course;
-
-        if (!$course) {
-            return;
-        }
-
-        $plans = $this->plansForProgression($progression);
-
-        $newItemsCreated = 0;
-
-        foreach ($plans as $plan) {
-            $exists = StudentFeeItem::query()
-                ->where('enrollment_id', $enrollment->id)
-                ->where('enrollment_progression_id', $progression->id)
-                ->where('course_fee_plan_id', $plan->id)
-                ->exists();
-
-            if ($exists) {
-                continue;
+        $billing = app(\App\Services\Finance\ProgressionBilling::class);
+        DB::transaction(function () use ($billing, $progression) {
+            $locked = EnrollmentProgression::lockForUpdate()->findOrFail($progression->id);
+            $preview = $billing->run($locked);
+            $issues = collect($preview)->filter(fn ($row) => str_starts_with($row['action'], 'Review'));
+            if ($issues->isNotEmpty()) {
+                logger()->warning('Automatic billing held for review', [
+                    'progression' => $locked->id, 'issues' => $issues->pluck('action')->all(),
+                ]);
+                return;
             }
-
-            StudentFeeItem::create([
-                'student_id' => $enrollment->student_id,
-                'enrollment_id' => $enrollment->id,
-                'enrollment_progression_id' => $progression->id,
-                'course_fee_plan_id' => $plan->id,
-                'trimester_id' => $progression->trimester_id,
-                'fee_definition_id' => $plan->fee_definition_id,
-                'description' => $plan->feeDefinition?->name ?? 'Fee',
-                'amount' => $plan->amount,
-                'amount_paid' => 0,
-                'balance' => $plan->amount,
-                'charge_date' => $progression->started_at ?? now()->toDateString(),
-                'due_date' => $progression->started_at ?? now()->toDateString(),
-                'status' => 'pending',
-            ]);
-
-            $newItemsCreated++;
-        }
-
-        // Auto-allocation disabled for now (Sep 2026 incident): applying
-        // prior unallocated payment balances to newly-created fee items via
-        // FIFO can override a deliberate manual allocation made elsewhere.
-        // See FeeItemAdjustmentService::update() and payments/index.blade.php's
-        // autoAllocateRemaining toggle for the same class of bug.
+            // Do not silently create unjournaled charges across a year boundary.
+            if ($preview && \App\Models\AccountingPeriod::exists()
+                && !\App\Models\AccountingPeriod::containingDate(($locked->started_at ?? $locked->trimester->start_date)->toDateString())
+                    ->where('status', 'open')->exists()) {
+                logger()->warning('Billing held until the accounting period opens', ['progression' => $locked->id]);
+                return;
+            }
+            if ($preview) {
+                $billing->run($locked, true);
+            }
+        });
     }
 
     public function plansForProgression(EnrollmentProgression $progression): \Illuminate\Support\Collection

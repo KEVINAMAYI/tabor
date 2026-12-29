@@ -403,10 +403,11 @@
     </table>
 
     {{-- LEDGER --}}
-    @if ($progression->status === 'upcoming')
-        <p>Upcoming trimester estimate. Expected fees are based on the current fee plan. The balance carried forward may change before the trimester begins.</p>
+    @php($pendingBilling = $progression->status === 'upcoming' && !collect($statement['ledger'])->contains('source_type', 'charge'))
+    @if ($pendingBilling)
+        <p>Billing pending. No charges have been posted for this trimester.</p>
     @endif
-    <div class="section">{{ $progression->status === 'upcoming' ? 'Estimated Fees and Balance' : 'Ledger' }}</div>
+    <div class="section">Ledger</div>
     <table class="ledger">
         <thead>
             <tr>
@@ -504,7 +505,9 @@
     </table>
 
     {{-- OUTSTANDING / CLEARED --}}
-    @if ($closing > 0)
+    @if ($pendingBilling)
+        <p>Balance shown includes posted transactions only.</p>
+    @elseif ($closing > 0)
         <div class="box-due">
             <div class="hd">Amount Outstanding</div>
             <div class="amt">KES {{ number_format($closing, 2) }}</div>

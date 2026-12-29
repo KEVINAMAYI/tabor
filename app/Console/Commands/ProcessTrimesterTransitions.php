@@ -137,7 +137,7 @@ class ProcessTrimesterTransitions extends Command
                     }
 
                     if (!$this->option('dry-run')) {
-                        $enrollment->progressions()->firstOrCreate(
+                        $prepared = $enrollment->progressions()->firstOrCreate(
                             ['trimester_sequence' => $nextSequence],
                             [
                                 'student_id' => $enrollment->student_id,
@@ -146,6 +146,7 @@ class ProcessTrimesterTransitions extends Command
                                 'started_at' => $next->start_date,
                             ]
                         );
+                        app(FeeGenerationService::class)->generateChargesForProgression($prepared);
                     }
                     $count++;
                 }

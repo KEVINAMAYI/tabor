@@ -94,7 +94,7 @@ function makeLedgerCharge(array $setup, float $amount, string $description = 'Tu
     ]);
 }
 
-test('next trimester statement opens 21 days early and bills only on activation after the calendar gap', function () {
+test('next trimester statement opens 21 days early and posts once before the calendar gap', function () {
     $setup = makeLedgerTestSetup('rollover');
     $setup['course']->update(['number_of_trimesters' => 2]);
     $setup['trimester']->update([
@@ -142,10 +142,11 @@ test('next trimester statement opens 21 days early and bills only on activation 
     $upcoming = $progressions()->where('trimester_id', $next->id)->sole();
     expect($upcoming->status)->toBe('upcoming')
         ->and($setup['progression']->fresh()->status)->toBe('active')
-        ->and($upcoming->feeItems()->count())->toBe(0);
+        ->and($upcoming->feeItems()->count())->toBe(1);
     $statement = app(StudentLedgerService::class)->buildProgressionStatement($setup['student'], $upcoming);
-    expect($statement['ledger']->where('source_type', 'estimate')->sum('dr'))->toBe(2500.0)
-        ->and($upcoming->feeItems()->count())->toBe(0);
+    expect($statement['ledger']->where('source_type', 'charge')->sum('dr'))->toEqual(2500.0)
+        ->and($statement['ledger']->contains('source_type', 'estimate'))->toBeFalse()
+        ->and($upcoming->feeItems()->count())->toBe(1);
 
     $run('2026-12-19');
     expect($setup['progression']->fresh()->status)->toBe('completed')
@@ -557,4 +558,72 @@ test('a payment correctly applied to an earlier German-chain level does not also
 
     expect($glb1PaymentRow['cr'])->toBe(1300.0)
         ->and($glb2PaymentRow)->toBeNull('a payment that already correctly displays on GLB1 must not also appear on GLB2');
+});
+
+test('upcoming exam uses previous amount and preserves zero edits on rerun', function () {
+    $s = makeLedgerTestSetup('carry');
+    $old = makeLedgerCharge($s, 13500, 'Exam Fee');
+    $old->feeDefinition->update(['slug' => 'exam-fee']);
+    $plan = CourseFeePlan::create(['course_id' => $s['course']->id, 'fee_definition_id' => $old->fee_definition_id,
+        'charge_timing' => 'every_trimester', 'amount' => 5000]);
+    $next = $s['trimester']->replicate();
+    $next->fill(['name' => 'Second', 'trimester_number' => 2, 'start_date' => '2026-05-01', 'end_date' => '2026-08-31'])->save();
+    $p = $s['progression']->replicate();
+    $p->trimester_id = $next->id;
+    $p->fill(['trimester_sequence' => 2, 'status' => 'upcoming', 'started_at' => '2026-05-01'])->save();
+    $service = app(\App\Services\Finance\ProgressionBilling::class);
+    expect($service->run($p)[0]['amount'])->toEqual(13500)->and($p->feeItems()->count())->toBe(0);
+    $service->run($p, true);
+    $item = $p->feeItems()->sole();
+    expect((float) $item->amount)->toEqual(13500);
+    $item->update(['amount' => 0, 'balance' => 0, 'status' => 'paid']);
+    $service->run($p, true);
+    expect((float) $p->feeItems()->sole()->amount)->toEqual(0);
+    $item->delete();
+    $plan->update(['charge_timing' => 'specific_trimester', 'trimester_sequence' => 2]);
+    expect($service->run($p)[0]['amount'])->toEqual(5000);
+    $old->update(['enrollment_progression_id' => null, 'trimester_id' => $p->trimester_id]);
+    $service->run($p, true);
+    expect($p->feeItems()->count())->toBe(0);
+});
+
+test('admin previews percentage discount and posts it once, with overlapping discounts rejected', function () {
+    $s = makeLedgerTestSetup('rules');
+    $charge = makeLedgerCharge($s, 3000);
+    $charge->feeDefinition->update(['slug' => 'tuition_fee', 'applies_once' => false]);
+    FeeDefinition::create(['name' => 'Discount', 'scope' => 'student','default_amount' => 0,
+        'slug' => 'discount', 'active' => true, 'applies_once' => false]);
+    $admin = User::factory()->create();
+    $admin->assignRole(\Spatie\Permission\Models\Role::findOrCreate('finance-manager'));
+    $this->actingAs($admin);
+    $component = \Livewire\Volt\Volt::test('admin.settings.fee-rules')
+        ->set('enrollment', $s['enrollment']->id)->set('kind', 'percent')
+        ->set('definition', $charge->fee_definition_id)->set('value', '10')
+        ->set('reason', 'Scholarship')->call('saveRule')->assertHasNoErrors()->assertSee('-300.00');
+    $p = $s['progression'];
+    $service = app(\App\Services\Finance\ProgressionBilling::class);
+    $component->call('post', $p->id, md5(json_encode($service->run($p))))->assertHasNoErrors();
+    $service->run($p, true);
+    expect((float) $p->feeItems()->sum('amount'))->toEqual(2700);
+    $component->set('value', '5')->set('reason', 'Overlap')->call('saveRule')->assertHasErrors('first');
+});
+
+
+test('fixed credits and selected charges respect ranges and posted amounts after a rule ends', function () {
+    $s = makeLedgerTestSetup('fixed');
+    $p = $s['progression'];
+    $user = User::factory()->create();
+    $discount = FeeDefinition::create(['name' => 'Discount', 'scope' => 'student', 'default_amount' => 0,
+        'slug' => 'discount', 'active' => true, 'applies_once' => false]);
+    $extra = FeeDefinition::create(['name' => 'Lab', 'scope' => 'trimester', 'default_amount' => 0,
+        'slug' => 'lab', 'active' => true, 'applies_once' => false]);
+    $base = ['first_term' => 1, 'enrollment_id' => $p->enrollment_id, 'created_by' => $user->id, 'reason' => 'Test'];
+    $credit = \App\Models\EnrollmentFeeRule::create($base + ['fee_definition_id' => $discount->id, 'kind' => 'discount', 'value' => 1500, 'last_term' => 1]);
+    $charge = \App\Models\EnrollmentFeeRule::create($base + ['fee_definition_id' => $extra->id, 'kind' => 'charge', 'value' => 2000, 'terms' => [1,3]]);
+    expect($credit->applies(2))->toBeFalse()->and($charge->applies(2))->toBeFalse()->and($charge->applies(3))->toBeTrue();
+    $service = app(\App\Services\FeeGenerationService::class);
+    $service->generateChargesForProgression($p);
+    $credit->update(['ended_by' => $user->id]);
+    $service->generateChargesForProgression($p);
+    expect($p->feeItems()->count())->toBe(2)->and((float) $p->feeItems()->sum('amount'))->toEqual(500);
 });
