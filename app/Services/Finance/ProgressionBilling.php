@@ -11,6 +11,40 @@ use Illuminate\Support\Facades\DB;
 
 class ProgressionBilling
 {
+    /** Compare posted discount totals in cents, never the last two individual rows. */
+    private function priorDiscounts(EnrollmentProgression $p): ?array
+    {
+        $term = (int) $p->trimester_sequence;
+        // An explicit schedule, including an ended rule, owns its eligibility decisions.
+        if ($term < 3 || EnrollmentFeeRule::where('enrollment_id', $p->enrollment_id)
+            ->whereIn('kind', ['discount', 'percent'])->exists()) {
+            return null;
+        }
+        $credits = StudentFeeItem::where('enrollment_id', $p->enrollment_id)
+            ->where('student_id', $p->student_id)
+            ->whereHas('feeDefinition', fn ($q) => $q->where('slug', 'discount')->where('active', true));
+        if ((clone $credits)->where('enrollment_progression_id', $p->id)->exists()) {
+            return null;
+        }
+
+        $totals = $credits->where('amount', '<', 0)->whereNotIn('status', ['cancelled', 'waived'])
+            ->whereHas('progression', fn ($q) => $q->where('enrollment_id', $p->enrollment_id)
+                ->whereIn('status', ['active', 'completed'])
+                ->whereIn('trimester_sequence', [$term - 2, $term - 1]))
+            ->with('progression')->get()
+            ->groupBy('progression.trimester_sequence')
+            ->map(fn ($rows) => $rows->sum(fn ($row) => (int) round(-100 * $row->amount)));
+
+        return isset($totals[$term - 2], $totals[$term - 1])
+            ? [$totals[$term - 2], $totals[$term - 1]] : null;
+    }
+
+    public function needsDiscountDecision(EnrollmentProgression $p): bool
+    {
+        $pair = $this->priorDiscounts($p);
+        return $pair !== null && $pair[0] !== $pair[1];
+    }
+
     /** Preview and posting use the same calculation. Posted rows always win. */
     public function run(EnrollmentProgression $progression, bool $post = false): array
     {
@@ -98,6 +132,13 @@ class ProgressionBilling
             $tuition = $prior->first(fn ($item) => $item->feeDefinition?->slug === 'tuition_fee');
             if ($tuition && !$items->contains('fee_definition_id', $tuition->fee_definition_id)) {
                 $rows[] = ['action' => 'Review missing tuition plan', 'description' => 'Tuition Fee', 'amount' => null];
+            }
+
+            $pair = $this->priorDiscounts($p);
+            if ($pair && $pair[0] === $pair[1] && $items->contains(fn ($item) => $item->amount > 0)
+                && $orphans->isEmpty()) {
+                $discount = FeeDefinition::where('slug', 'discount')->where('active', true)->firstOrFail();
+                $add($discount, -$pair[0] / 100, 'Matching discounts from previous two terms');
             }
 
             foreach ($rules->whereIn('kind', ['discount', 'percent']) as $rule) {

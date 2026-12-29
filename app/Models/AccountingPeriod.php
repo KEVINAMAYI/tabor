@@ -36,6 +36,6 @@ class AccountingPeriod extends Model
 
     public function scopeContainingDate($query, $date)
     {
-        return $query->where('start_date', '<=', $date)->where('end_date', '>=', $date);
+        return $query->whereDate('start_date', '<=', $date)->whereDate('end_date', '>=', $date);
     }
 }

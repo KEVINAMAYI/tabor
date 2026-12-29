@@ -18,6 +18,10 @@ use Illuminate\Support\Facades\Artisan;
 
 function makeRolloverEnrollment(string $suffix, string $status = 'active'): array
 {
+    $periodDates = ['start_date' => '2026-01-01', 'end_date' => '2026-12-31'];
+    $year = \App\Models\FinancialYear::create($periodDates + ['name' => 'Test year']);
+    \App\Models\AccountingPeriod::create($periodDates + ['financial_year_id' => $year->id,
+        'name' => 'Test period', 'period_number' => 1, 'status' => 'open']);
     $intake = Intake::create(['name' => "Intake {$suffix}", 'starts_at' => '2026-01-01']);
 
     $course = Course::create([
@@ -234,4 +238,63 @@ test('a continuous-intake (German) progression is not completed early just becau
     Artisan::call('finance:process-trimester-transitions', ['--date' => '2026-10-24']);
     expect($progression->fresh()->status)->toBe('completed')
         ->and($progression->fresh()->completed_at->toDateString())->toBe('2026-10-23');
+});
+
+test('daily job catches up during a calendar gap and retries closed periods without duplicate fees or discounts', function () {
+    ['t1' => $first, 'enrollment' => $enrollment, 'student' => $student] = makeRolloverEnrollment('gap');
+    $next = Trimester::create(['academic_year_id' => $first->academic_year_id,
+        'name' => 'Second', 'trimester_number' => 2, 'start_date' => '2026-05-15',
+        'end_date' => '2026-08-31', 'status' => 'upcoming']);
+    $p = $enrollment->progressions()->create(['student_id' => $student->id, 'trimester_id' => $next->id,
+        'trimester_sequence' => 2, 'status' => 'upcoming', 'started_at' => $next->start_date]);
+    $discount = FeeDefinition::create(['name' => 'Discount','slug' => 'discount','scope' => 'student',
+        'active' => true,'applies_once' => false,'default_amount' => 0]);
+    \App\Models\EnrollmentFeeRule::create(['enrollment_id' => $enrollment->id, 'fee_definition_id' => $discount->id,
+        'first_term' => 2, 'value' => 100, 'kind' => 'discount','reason' => 'Test','created_by' => $student->user_id]);
+    $run = fn ($dry = false) => $this->artisan('finance:process-trimester-transitions',
+        ['--date' => '2026-05-02','--dry-run' => $dry])->assertSuccessful();
+    $period = \App\Models\AccountingPeriod::firstOrFail();
+    $period->update(['status' => 'closed']);
+    $run();
+    expect($p->feeItems()->count())->toBe(0);
+    $period->update(['status' => 'open']);
+    $run(true);
+    expect($p->feeItems()->count())->toBe(0);
+    $run();
+    $run();
+    expect($p->fresh()->status)->toBe('upcoming')->and($p->feeItems()->count())->toBe(2)
+        ->and((float) $p->feeItems()->sum('amount'))->toEqual(900);
+});
+
+test('daily billing compares consecutive discount totals and respects a finance decision', function () {
+    ['t1'=>$t1, 'student'=>$student, 'course'=>$course, 'enrollment'=>$e, 'progression'=>$p1] = makeRolloverEnrollment('match');
+    $course->update(['number_of_trimesters'=>3]);
+    $periods = [1=>$p1];
+    foreach ([2=>['2026-05-01','2026-08-31','completed'],3=>['2026-09-01','2026-12-31','upcoming']] as $seq=>[$from,$to,$status]) {
+        $t = Trimester::create(['academic_year_id'=>$t1->academic_year_id,'name'=>"T$seq",'trimester_number'=>$seq,
+            'start_date'=>$from,'end_date'=>$to,'status'=>$seq===2?'closed':'upcoming']);
+        $periods[$seq] = $e->progressions()->create(['student_id'=>$student->id,'trimester_id'=>$t->id,
+            'trimester_sequence'=>$seq,'status'=>$status,'started_at'=>$from]);
+    }
+    $def = FeeDefinition::create(['name'=>'Discount','slug'=>'discount','scope'=>'student','active'=>true,'default_amount'=>0]);
+    $credit = fn ($seq,$amount) => $periods[$seq]->feeItems()->create(['student_id'=>$student->id,
+        'enrollment_id'=>$e->id,'trimester_id'=>$periods[$seq]->trimester_id,'fee_definition_id'=>$def->id,
+        'description'=>'Discount','amount'=>-$amount,'balance'=>-$amount,'status'=>'paid','charge_date'=>$periods[$seq]->started_at]);
+    $credit(1,100);
+    $credit(1,50);
+    $billing = app(\App\Services\Finance\ProgressionBilling::class);
+    $p = $periods[3];
+    expect($billing->needsDiscountDecision($p))->toBeFalse()
+        ->and(collect($billing->run($p))->where('amount','<',0))->toHaveCount(0);
+    $latest = $credit(2,150.01);
+    $run = fn () => $this->artisan('finance:process-trimester-transitions',['--date'=>'2026-08-25'])->assertSuccessful();
+    $run();
+    expect($billing->needsDiscountDecision($p))->toBeTrue()->and($p->feeItems()->count())->toBe(0);
+    $latest->update(['amount'=>-150,'balance'=>-150]);
+    $run();
+    $run();
+    expect($p->feeItems()->count())->toBe(2)->and((float)$p->feeItems()->sum('amount'))->toEqual(850);
+    $p->feeItems()->where('amount','<',0)->update(['amount'=>-125,'balance'=>-125]);
+    $run();
+    expect((float)$p->feeItems()->sum('amount'))->toEqual(875);
 });

@@ -95,6 +95,10 @@ function makeLedgerCharge(array $setup, float $amount, string $description = 'Tu
 }
 
 test('next trimester statement opens 21 days early and posts once before the calendar gap', function () {
+    $periodDates = ['start_date' => '2026-01-01', 'end_date' => '2027-12-31'];
+    $year = \App\Models\FinancialYear::create($periodDates + ['name' => 'Test year']);
+    \App\Models\AccountingPeriod::create($periodDates + ['financial_year_id' => $year->id,
+        'name' => 'Test period', 'period_number' => 1, 'status' => 'open']);
     $setup = makeLedgerTestSetup('rollover');
     $setup['course']->update(['number_of_trimesters' => 2]);
     $setup['trimester']->update([

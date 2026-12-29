@@ -17,7 +17,7 @@ class ProcessTrimesterTransitions extends Command
         {--date= : Process transitions as of this date YYYY-MM-DD}
         {--dry-run : Preview only}';
 
-    protected $description = 'Close completed progressions, activate current trimester progressions, and generate charges only when progressions are created/activated';
+    protected $description = 'Close completed progressions, activate current trimester progressions, and reconcile active and upcoming charges daily';
 
     protected array $billableEnrollmentStatuses = [
         'active',
@@ -39,6 +39,14 @@ class ProcessTrimesterTransitions extends Command
         }
 
         try {
+            $dry = (bool) $this->option('dry-run');
+            $calendar = app(\App\Services\Accounting\FinancialCalendar::class);
+            foreach ($calendar->sync($processDate, $this->nextProgressionLeadDays, $dry) as $change) {
+                $this->line(($dry ? 'Preview: ' : '').$change);
+                if (!$dry) {
+                    Log::info('Financial calendar: '.$change);
+                }
+            }
             DB::transaction(function () use ($processDate) {
                 $this->syncTrimesterStatuses($processDate);
 
@@ -51,6 +59,9 @@ class ProcessTrimesterTransitions extends Command
                 }
             });
 
+            if ($this->reconcileBilling($processDate) > 0) {
+                return self::FAILURE;
+            }
             $this->info('Trimester transitions processed successfully.');
 
             return self::SUCCESS;
@@ -64,6 +75,96 @@ class ProcessTrimesterTransitions extends Command
 
             return self::FAILURE;
         }
+    }
+
+    /**
+     * Runs outside the academic transaction, including days between trimesters.
+     * A failed posting rolls back just that student's billing.
+     */
+    private function reconcileBilling($date): int
+    {
+        $dry = (bool) $this->option('dry-run');
+        $checked = $held = $failed = $items = 0;
+        $net = 0;
+        $next = Trimester::whereDate('start_date', '>', $date)->orderBy('start_date')->orderBy('id')->first();
+        $current = $this->getActiveTrimester($date);
+        $ids = array_filter([$current?->id, $next?->id]);
+
+        foreach (EnrollmentProgression::whereIn('trimester_id', $ids)
+            ->whereIn('status', ['active', 'upcoming'])
+            ->whereHas('enrollment', fn ($q) => $q->where('status', 'active'))
+            ->lazyById(100) as $candidate) {
+            try {
+                $result = DB::transaction(function () use ($candidate, $date, $current, $next, $dry) {
+                    $enrollment = Enrollment::whereKey($candidate->enrollment_id)->where('status', 'active')
+                        ->when(!$dry, fn ($q) => $q->lockForUpdate())->first();
+                    if (!$enrollment?->course) {
+                        return null;
+                    }
+                    $p = $enrollment->progressions()->whereKey($candidate->id)
+                        ->when(!$dry, fn ($q) => $q->lockForUpdate())->first();
+                    if (!$p || $p->student_id != $enrollment->student_id) {
+                        return null;
+                    }
+                    if ($p->status === 'upcoming' && $p->trimester_id == $next?->id) {
+                        $prior = $enrollment->progressions()->where('trimester_sequence', $p->trimester_sequence - 1)
+                            ->whereIn('status', ['completed','active'])->first();
+                        if (!$prior?->trimester || $enrollment->course->allows_continuous_intake
+                            || $p->trimester_sequence > $enrollment->course->number_of_trimesters
+                            || $date->lt($prior->trimester->end_date->copy()->subDays($this->nextProgressionLeadDays))) {
+                            return null;
+                        }
+                    } elseif ($p->status !== 'active' || $p->trimester_id != $current?->id) {
+                        return null;
+                    }
+
+                    $billing = app(\App\Services\Finance\ProgressionBilling::class);
+                    $rows = $billing->run($p);
+                    $issues = collect($rows)->pluck('action')->filter(fn ($action) => str_starts_with($action, 'Review'))->values()->all();
+                    $chargeDate = ($p->started_at ?? $p->trimester->start_date)->toDateString();
+                    if ($rows && !\App\Models\AccountingPeriod::containingDate($chargeDate)->where('status', 'open')
+                        ->when(!$dry, fn ($q) => $q->sharedLock())->first()) {
+                        $issues[] = "No open accounting period for {$chargeDate}";
+                    }
+                    if ($rows && $billing->needsDiscountDecision($p)) {
+                        $issues[] = 'Previous two discounts differ. Confirm the approved amount in Student Fee Items';
+                    }
+                    if (!$dry && !$issues && $rows && $billing->run($p, true) !== $rows) {
+                        throw new \RuntimeException('Charges changed during billing');
+                    }
+                    return compact('issues', 'rows');
+                }, 3);
+                if (!$result) {
+                    continue;
+                }
+                $checked++;
+                if ($result['issues']) {
+                    $held++;
+                    $message = "Enrollment {$candidate->enrollment_id} held: ".implode(', ', $result['issues']);
+                    $this->warn($message);
+                    if (!$dry) {
+                        Log::warning($message);
+                    }
+                    continue;
+                }
+                foreach ($result['rows'] as $row) {
+                    $items++;
+                    $net += $row['amount'];
+                    $this->line("Enrollment {$candidate->enrollment_id} T{$candidate->trimester_sequence} | {$row['description']} | {$row['amount']} | {$row['action']}");
+                }
+            } catch (\Throwable $e) {
+                $failed++;
+                report($e);
+                $this->error("Billing failed for progression {$candidate->id}. See log. Will retry next run.");
+            }
+        }
+        $summary = "Billing checked {$checked}, held {$held}, failed {$failed}, ".($dry ? 'would post' : 'posted')
+            ." {$items} items, net KES ".number_format($net, 2);
+        $this->info($summary);
+        if (!$dry) {
+            Log::info($summary);
+        }
+        return $failed;
     }
 
     protected function syncTrimesterStatuses($processDate): void
@@ -137,7 +238,7 @@ class ProcessTrimesterTransitions extends Command
                     }
 
                     if (!$this->option('dry-run')) {
-                        $prepared = $enrollment->progressions()->firstOrCreate(
+                        $enrollment->progressions()->firstOrCreate(
                             ['trimester_sequence' => $nextSequence],
                             [
                                 'student_id' => $enrollment->student_id,
@@ -146,7 +247,6 @@ class ProcessTrimesterTransitions extends Command
                                 'started_at' => $next->start_date,
                             ]
                         );
-                        app(FeeGenerationService::class)->generateChargesForProgression($prepared);
                     }
                     $count++;
                 }
@@ -309,9 +409,6 @@ class ProcessTrimesterTransitions extends Command
                     'started_at' => $existingForTrimester->started_at
                         ?? $activeTrimester->start_date,
                 ]);
-
-                app(FeeGenerationService::class)
-                    ->generateChargesForProgression($existingForTrimester);
             }
 
             return;
@@ -356,7 +453,7 @@ class ProcessTrimesterTransitions extends Command
             return;
         }
 
-        $progression = EnrollmentProgression::create([
+        EnrollmentProgression::create([
             'student_id' => $enrollment->student_id,
             'enrollment_id' => $enrollment->id,
             'trimester_id' => $activeTrimester->id,
@@ -364,9 +461,6 @@ class ProcessTrimesterTransitions extends Command
             'status' => 'active',
             'started_at' => $activeTrimester->start_date,
         ]);
-
-        app(FeeGenerationService::class)
-            ->generateChargesForProgression($progression);
     }
 
     protected function createFirstProgressionIfDue(Enrollment $enrollment, Trimester $activeTrimester): void
@@ -380,13 +474,10 @@ class ProcessTrimesterTransitions extends Command
             return;
         }
 
-        $progression = app(EnrollmentProgressionService::class)
+        app(EnrollmentProgressionService::class)
             ->createFirstProgression($enrollment);
 
         app(FeeGenerationService::class)
             ->generateStudentOnceFees($enrollment);
-
-        app(FeeGenerationService::class)
-            ->generateChargesForProgression($progression);
     }
 }
