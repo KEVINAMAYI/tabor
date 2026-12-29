@@ -399,7 +399,8 @@
                     {{ optional($statement['end_date'])->format('d M Y') ?? '-' }}</span></td>
             <td><span class="lbl">Progression</span><span class="val">Trimester
                     {{ $progression->trimester_sequence }}{{ $course?->number_of_trimesters ? ' of ' . $course->number_of_trimesters : '' }}
-                    - {{ str_replace('_', ' ', ucfirst($progression->status)) }}</span></td>
+                    {{-- - {{ str_replace('_', ' ', ucfirst($progression->status))}} --}}
+                </span></td>
         </tr>
     </table>
 
