@@ -305,6 +305,7 @@
         $trimester = $statement['trimester'];
         $academicYear = $statement['academic_year'];
         $progression = $statement['progression'];
+        $pendingBilling = $progression->status === 'upcoming' && !collect($statement['ledger'])->contains('source_type', 'charge');
 
         $name = trim(($student->first_name ?? '') . ' ' . ($student->last_name ?? ''));
         $studNo =
@@ -403,7 +404,6 @@
     </table>
 
     {{-- LEDGER --}}
-    @php($pendingBilling = $progression->status === 'upcoming' && !collect($statement['ledger'])->contains('source_type', 'charge'))
     @if ($pendingBilling)
         <p>Billing pending. No charges have been posted for this trimester.</p>
     @endif
